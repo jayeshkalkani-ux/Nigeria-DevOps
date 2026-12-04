@@ -56,11 +56,95 @@ data:
     SUPERSET_WEBSERVER_TIMEOUT = {{ .Values.server.timeoutSeconds }}
 
     ENABLE_PROXY_FIX = True                         # behind ingress-nginx: trust X-Forwarded-Proto/Host
+
+    _APP_ROOT = "{{ include "superset.root" . }}"   # URL prefix ("/superset"), "" on a host of its own
+
+    # Languages offered in the navbar dropdown (values: config.languages). Superset's default is {} (i18n off).
+    LANGUAGES = {{ .Values.config.languages | default dict | toJson }}
+
+
+    def _bootstrap_overrides(bootstrap_data):
+        """Adjusts the navbar data the UI gets on every page (merged into the bootstrap payload)."""
+        import copy
+        menu = bootstrap_data.get("menu_data")
+        if not isinstance(menu, dict):
+            return {}
+        menu = copy.deepcopy(menu)
+        nav = menu.get("navbar_right") or {}
+        # 6.1.0 shows the language dropdown only for len(languages) > 1; show it for a single language too
+        if LANGUAGES:
+            nav["show_language_picker"] = True
+        # Logout under a path (apache/superset#40576, fixed on master by #38033, not in 6.1.x): the server sends
+        # user_logout_url already prefixed (/superset/logout/) and the UI's ensureAppRoot() prefixes it again
+        # (/superset/superset/logout/ -> 404). Strip the prefix so the UI adds it once. Drop after upgrading.
+        url = nav.get("user_logout_url")
+        if _APP_ROOT and isinstance(url, str) and url.startswith(_APP_ROOT + "/"):
+            nav["user_logout_url"] = url[len(_APP_ROOT):]
+        return {"menu_data": menu}
+
+
+    COMMON_BOOTSTRAP_OVERRIDES_FUNC = _bootstrap_overrides
     {{- if include "superset.root" . }}
 
     # Under a path the default logo URL gets the prefix twice (/superset/superset/static/...); pinning it
     # here keeps Superset from adding its own prefix, and the UI adds it once.
     APP_ICON = "{{ include "superset.root" . }}/static/assets/images/superset-logo-horiz.png"
+
+
+    # Same bug for chart downloads (apache/superset#35883): exportChart() prefixes /api/v1/chart/data and
+    # SupersetClient.postForm() prefixes it again, so the browser POSTs to /superset/superset/api/v1/... -> 404.
+    # ADDITIONAL_MIDDLEWARE wraps Superset's AppRootMiddleware, so it sees the raw path first; collapse the double
+    # prefix for /api/ only (/superset/superset/explore_json/ etc. are real legacy routes and must stay).
+    class _CollapseDoubleAppRootApi:
+        _BAD = _APP_ROOT + _APP_ROOT + "/api/"
+        _GOOD = _APP_ROOT + "/api/"
+
+        def __init__(self, wsgi_app):
+            self.wsgi_app = wsgi_app
+
+        def __call__(self, environ, start_response):
+            path = environ.get("PATH_INFO", "")
+            if path.startswith(self._BAD):
+                environ["PATH_INFO"] = self._GOOD + path[len(self._BAD):]
+            return self.wsgi_app(environ, start_response)
+
+
+    ADDITIONAL_MIDDLEWARE = [_CollapseDoubleAppRootApi]
+    {{- end }}
+    {{- if .Values.lenspack.enabled }}
+
+    # Lenspack plugin (copied by the copy-lenspack-plugin init container); Superset starts without it if it fails
+    sys.path.append("/app/lenspack")
+    try:
+        from lenspack_superset import *  # noqa: E402,F401,F403
+    except Exception:  # noqa: BLE001
+        import logging
+
+        logging.getLogger(__name__).exception("Lenspack plugin not loaded; Superset runs without it")
+    {{- end }}
+
+    {{- if .Values.analytics.loaders }}
+
+    # Google Analytics (analytics.loaders): extend Superset's default CSP so GTM/GA can send hits. script-src needs
+    # nothing: the loader tag carries the nonce and 'strict-dynamic' trusts the scripts it adds.
+    import copy as _copy
+
+    _defaults = sys.modules.get("superset.config")   # this file is imported by superset.config, after its defaults
+    if _defaults is None:
+        import superset.config as _defaults  # noqa: E402
+    TALISMAN_CONFIG = _copy.deepcopy(_defaults.TALISMAN_CONFIG)
+    _csp = TALISMAN_CONFIG["content_security_policy"]
+    # Hosts from Google's CSP guide (developers.google.com/tag-platform/security/guides/csp): "Google Analytics without
+    # any Ads features", plus Tag Manager Preview mode (tagmanager.google.com, gstatic, Google Fonts)
+    _ADD = {
+        "connect-src": ["https://www.googletagmanager.com", "https://*.google-analytics.com", "https://*.google.com"],
+        "img-src": ["https://www.googletagmanager.com", "https://*.google-analytics.com",
+                    "https://ssl.gstatic.com", "https://www.gstatic.com"],
+        "style-src": ["https://www.googletagmanager.com", "https://tagmanager.google.com", "https://fonts.googleapis.com"],
+        "font-src": ["https://fonts.gstatic.com", "data:"],
+    }
+    for _key, _hosts in _ADD.items():
+        _csp[_key] = list(_csp.get(_key) or ["'self'"]) + _hosts
     {{- end }}
 
   # Init container: prepares Superset before the web server starts. Every step is idempotent (runs on each start).
@@ -104,6 +188,12 @@ data:
       2. the read-only "HCM Viewer" role: Gamma without editing rights (+ access to that connection, if any)
       3. the admin / editor / viewer logins. Their roles, and their passwords (from the Secret), are re-applied on
          every start, so rotating a password in the Secret and restarting the pod changes the login.
+    {{- if .Values.lenspack.enabled }}
+      4. Lenspack (lenspack.enabled): its two roles (no Superset permissions) and its own login, re-applied the same way.
+    {{- end }}
+    {{- if .Values.scopedEditorRoles }}
+      5. the scoped editor roles (scopedEditorRoles): editing + SQL Lab on their listed existing connections only.
+    {{- end }}
     """
     import os
     from urllib.parse import quote
@@ -140,6 +230,30 @@ data:
     def read_only(pvm):
         name, view = pvm.permission.name, pvm.view_menu.name
         return name not in EDIT_PERMISSIONS and not (name == "can_write" and view in EDIT_VIEWS)
+    {{- if .Values.scopedEditorRoles }}
+
+
+    # Scoped editor roles (scopedEditorRoles): role name -> names of the existing connections it may use
+    SCOPED_EDITOR_ROLES = {
+    {{- $builtIn := list "Admin" "Alpha" "Gamma" "sql_lab" "Public" "HCM Viewer" .Values.lenspack.roles.user .Values.lenspack.roles.admin }}
+    {{- $seen := list }}
+    {{- range .Values.scopedEditorRoles }}
+    {{- $name := toString (required "scopedEditorRoles[].name" .name) }}
+    {{- if has $name $builtIn }}{{ fail (printf "scopedEditorRoles: %q is a built-in role" $name) }}{{ end }}
+    {{- if has $name $seen }}{{ fail (printf "scopedEditorRoles: %q is listed twice" $name) }}{{ end }}
+    {{- $seen = append $seen $name }}
+        {{ $name | quote }}: [{{ range $i, $c := .connections }}{{ if $i }}, {{ end }}{{ $c | quote }}{{ end }}],
+    {{- end }}
+    }
+    # Alpha + sql_lab permissions they leave out: global or per-object access (only their own connections are granted),
+    # import and upload (bundles can create connections)
+    SCOPED_LEAVE_OUT = {"all_datasource_access", "all_database_access", "all_query_access", "database_access",
+                        "catalog_access", "schema_access", "datasource_access", "can_import", "can_upload"}
+    # Whole views they leave out: shared across all users, so other people's annotation layers and CSS templates
+    # would show; also bulk import/export and user-registration management
+    SCOPED_LEAVE_OUT_VIEWS = {"ImportExportRestApi", "Annotation", "Annotation Layers", "CssTemplate", "CSS Templates",
+                              "UserRegistrationsRestAPI"}
+    {{- end }}
 
 
     app = create_app()
@@ -174,4 +288,80 @@ data:
             if not check_password_hash(user.password, password):
                 sm.reset_password(user.id, password)
                 print(f"reset password of {username}")
+        {{- if .Values.lenspack.enabled }}
+
+        # Lenspack's roles (no Superset permissions; Lenspack reads them by name)
+        for name in [r for r in ({{ .Values.lenspack.roles.user | quote }}, {{ .Values.lenspack.roles.admin | quote }}) if r]:
+            if sm.find_role(name) is None:
+                sm.add_role(name)
+                print(f"created role {name}")
+        db.session.commit()
+
+        # Lenspack's login: Admin, to save dashboards it doesn't own (each person's rights are checked per request).
+        # Skipped without the Secret's key.
+        LENSPACK_USER = {{ .Values.lenspack.serviceUser | quote }}
+        lenspack_password = os.environ.get("LENSPACK_PASSWORD", "")
+        if LENSPACK_USER in {u[0] for u in USERS}:
+            raise SystemExit(f"lenspack.serviceUser must not be one of the fixed logins ({LENSPACK_USER})")
+        if len(lenspack_password) < 24:
+            print(f"WARNING: {{ .Values.secretName }} has no {{ .Values.lenspack.passwordKey }} of at least 24 characters; "
+                  f"{LENSPACK_USER} login not created or updated")
+        else:
+            admin_role = sm.find_role("Admin")
+            user = sm.find_user(username=LENSPACK_USER)
+            if user is None:
+                if not sm.add_user(LENSPACK_USER, "Lenspack", "Service", f"{LENSPACK_USER}@lenspack.invalid",
+                                   [admin_role], lenspack_password):
+                    raise SystemExit(f"could not create user {LENSPACK_USER}")
+                print(f"created user {LENSPACK_USER}")
+            else:
+                user.roles = [admin_role]
+                user.active = True
+                db.session.commit()
+                if not check_password_hash(user.password, lenspack_password):
+                    sm.reset_password(user.id, lenspack_password)
+                    print(f"reset password of {LENSPACK_USER}")
+        {{- end }}
+        {{- if .Values.scopedEditorRoles }}
+
+        # Scoped editor roles: Alpha + sql_lab minus SCOPED_LEAVE_OUT*, plus database_access on their own connections
+        from superset.models.core import Database
+
+        editor_base = [p for p in {p.id: p for name in ("Alpha", "sql_lab") for p in sm.find_role(name).permissions}.values()
+                       if p.permission.name not in SCOPED_LEAVE_OUT and p.view_menu.name not in SCOPED_LEAVE_OUT_VIEWS]
+        for role_name, connection_names in SCOPED_EDITOR_ROLES.items():
+            if not connection_names:
+                print(f"WARNING: role {role_name} has no connections in scopedEditorRoles; left as it was")
+                continue
+            databases = db.session.query(Database).filter(Database.database_name.in_(connection_names)).all()
+            missing = set(connection_names) - {d.database_name for d in databases}
+            if missing:
+                print(f"WARNING: no database connection named {', '.join(sorted(missing))}; role {role_name} left as it was")
+                continue
+            role = sm.find_role(role_name) or sm.add_role(role_name)
+            role.permissions = editor_base + [sm.add_permission_view_menu("database_access", d.perm) for d in databases]
+            db.session.commit()
+            print(f"applied role {role_name} on {', '.join(connection_names)} ({len(role.permissions)} permissions)")
+        {{- end }}
         print("Superset setup done")
+  {{- if .Values.analytics.loaders }}
+
+  # Mounted over the image's empty templates/tail_js_custom_extra.html (analytics.templatePath): end of every page.
+  # The host is checked in the browser (location.hostname): behind the prod ingress Flask's request.host is not the
+  # public host, so a server-side check never matched. The inline script carries Superset's CSP nonce; under
+  # 'strict-dynamic' the loader it adds is trusted too. Hosts not in analytics.loaders (e.g. Bauchi) load nothing.
+  tail_js_custom_extra.html: |
+    {% import "superset/macros.html" as macros %}
+    <script nonce="{{ "{{" }} macros.get_nonce() {{ "}}" }}">
+      (function () {
+        var loaders = { {{- range .Values.analytics.loaders }}{{ .host | quote }}: {{ .src | quote }}, {{ end -}} };
+        var src = loaders[window.location.hostname];
+        if (!src || window.__supersetAnalyticsLoader) return;
+        window.__supersetAnalyticsLoader = true;
+        var s = document.createElement("script");
+        s.async = true;
+        s.src = src;
+        document.head.appendChild(s);
+      })();
+    </script>
+  {{- end }}

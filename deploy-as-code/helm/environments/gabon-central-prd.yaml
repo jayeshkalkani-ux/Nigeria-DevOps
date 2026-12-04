@@ -18,7 +18,7 @@ workbench-ui:
   namespace: gabon
   image:
     repository: egovio/workbench-ui
-    tag: nigeria_mc-5212cd5
+    tag: borno-ProdUat_Build-v1-adc912a
   custom-js-injection: |
     sub_filter.conf: "
       sub_filter  '<head>' '<head>
@@ -29,7 +29,7 @@ payments-ui:
   namespace: gabon
   image:
     repository: egovio/payments-ui
-    tag: HDDF-4931-427abb8
+    tag: gabon_payments_currency-cea2343
   custom-js-injection: |
     sub_filter.conf: "
       sub_filter  '<head>' '<head>
@@ -41,10 +41,10 @@ excel-ingestion:
     dbMigration:
       image:
         repository: "excel-ingestion-db"
-        tag: nigeria-go-deep-2-0248b5f
+        tag: master-ekfrazo-bankaccnum-02-ed71492
   image:
     repository: egovio/excel-ingestion
-    tag: nigeria-go-deep-2-0248b5f
+    tag: master-ekfrazo-bankaccnum-02-ed71492
   namespace: gabon
   service:
     additionalAnnotations: |
@@ -87,10 +87,10 @@ project-factory:
     dbMigration:
       image:
         repository: "project-factory-db"
-        tag: nigeria-go-deep-2-bf6b8e3
+        tag: master-ekfrazo-bankaccnum-02-ed71492
   image:
     repository: egovio/project-factory
-    tag: nigeria-go-deep-2-bf6b8e3
+    tag: master-ekfrazo-bankaccnum-02-ed71492
   central-instance-enabled: false
   central-instance-build: true
   namespace: gabon
@@ -122,6 +122,7 @@ project-factory:
   IS_ENVIRONMENT_CENTRAL_INSTANCE: false
   DB_SCHEMA: gabon
   defaultTenantId: gabon
+  factory-kafka-tenant-id-pattern: ""
   saveCampaignDetails: "gabon-save-campaign-details"
   updateCampaignDetails: "gabon-update-campaign-details"
   saveProjectCampaignDetailsTopic: "gabon-save-project-campaign-details"
@@ -186,10 +187,10 @@ health-expense-calculator:
     dbMigration:
       image:
         repository: "health-expense-calculator-db"
-        tag: nigeria-go-deep-3fa1c21
+        tag: gabon_calculator_bill_changes-dfd5608
   image:
     repository: egovio/health-expense-calculator
-    tag: nigeria-go-deep-3fa1c21
+    tag: gabon_calculator_bill_changes-dfd5608
   spring-kafka-consumer-group-id: "gabon-health-expense-calculator"
   namespace: gabon
   heap: "-Xmx256m -Xms256m"
@@ -242,7 +243,7 @@ transformer:
   namespace: "gabon"
   image:
     repository: egovio/transformer
-    tag: customize-2.1-transformer-mh-gabon-79c818c
+    tag: gabon-scan-codes-arrays-f35fdc9
   replicas: 1
   heap: "-Xmx1536m -Xms1536m"
   hpa:
@@ -333,13 +334,6 @@ transformer:
   transformer-error-topic: "gabon-transformer-error-topic"
   egov-boundary-hierarchy-types: "ADMIN"
   transformer-producer-push-batch-size: "100"
-  transformer-consumer-attendance-enabled: "false"
-  transformer-consumer-attendance-staff-enabled: "false"
-  transformer-consumer-attendee-enabled: "false"
-  transformer-consumer-bill-enabled: "false"
-  transformer-consumer-billdetail-enabled: "false"
-  transformer-consumer-billreport-enabled: "false"
-  transformer-consumer-musterroll-enabled: "false"
   transformer-consumer-service-enabled: "false"
   transformer-consumer-side-effect-enabled: "false"
   hcm-bednets-required-calculate: "false"
